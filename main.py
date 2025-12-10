@@ -5,197 +5,197 @@ from scipy.interpolate import interp1d
 from scipy.linalg import lstsq
 from scipy.optimize import least_squares
 
-def fractional_delay(sig, delay_s, fs, kind='cubic'):
+def shift_signal(sig, delay, sr, how='cubic'):
     n = np.arange(len(sig))
-    t_sig = n / fs
-    f = interp1d(t_sig, sig, kind=kind, bounds_error=False, fill_value=0.0)
-    shifted_t = t_sig - delay_s
-    return f(shifted_t)
+    time_axis = n / sr
+    f = interp1d(time_axis, sig, kind=how, bounds_error=False, fill_value=0.0)
+    new_times = time_axis - delay
+    return f(new_times)
 
-def gcc_phat(sig1, sig2, fs, max_tau=None, interp=8):
-    n = sig1.shape[0] + sig2.shape[0]
-    SIG1 = np.fft.rfft(sig1, n=n)
-    SIG2 = np.fft.rfft(sig2, n=n)
-    R = SIG1 * np.conj(SIG2)
-    denom = np.abs(R)
-    denom[denom == 0] = 1e-12
-    R /= denom
-    cc = np.fft.irfft(R, n=n * interp)
-    max_shift = int((n * interp - 1) / 2)
-    if max_tau is not None:
-        max_shift = min(max_shift, int(np.ceil(max_tau * fs * interp)))
-    cc = np.concatenate((cc[-max_shift:], cc[:max_shift+1]))
-    shifts = np.arange(-max_shift, max_shift+1) / float(interp)
-    tau_idx = np.argmax(np.abs(cc))
-    tau = shifts[tau_idx] / fs
-    return float(tau), cc, shifts / fs
+def get_gcc_phat(s1, s2, sr, limit=None, factor=8):
+    total = s1.shape[0] + s2.shape[0]
+    S1 = np.fft.rfft(s1, n=total)
+    S2 = np.fft.rfft(s2, n=total)
+    X = S1 * np.conj(S2)
+    den = np.abs(X)
+    den[den == 0] = 1e-12
+    X /= den
+    corr = np.fft.irfft(X, n=total * factor)
+    half = int((total * factor - 1) / 2)
+    if limit is not None:
+        half = min(half, int(np.ceil(limit * sr * factor)))
+    corr = np.concatenate((corr[-half:], corr[:half+1]))
+    lags = np.arange(-half, half+1) / float(factor)
+    peak = np.argmax(np.abs(corr))
+    dt = lags[peak] / sr
+    return float(dt), corr, lags / sr
 
-def parabolic_peak(cc, idx):
-    if idx <= 0 or idx >= (len(cc) - 1):
-        return idx
-    y0, y1, y2 = cc[idx-1], cc[idx], cc[idx+1]
-    denom = (y0 - 2*y1 + y2)
-    if denom == 0:
-        return idx
-    shift = 0.5 * (y0 - y2) / denom
-    return idx + shift
+def fit_parabola(arr, peak_loc):
+    if peak_loc <= 0 or peak_loc >= (len(arr) - 1):
+        return peak_loc
+    a, b, c = arr[peak_loc-1], arr[peak_loc], arr[peak_loc+1]
+    bottom = (a - 2*b + c)
+    if bottom == 0:
+        return peak_loc
+    offset = 0.5 * (a - c) / bottom
+    return peak_loc + offset
 
-def tdoa_ls_position(mics, tdoas, c=343.0):
-    r = c * np.asarray(tdoas)
-    x0, y0 = mics[0]
-    A = []
-    b = []
-    for i in range(1, len(mics)):
-        xi, yi = mics[i]
-        ri = r[i-1]
-        A.append([2*(xi - x0), 2*(yi - y0)])
-        b.append((xi**2 + yi**2) - (x0**2 + y0**2) - ri**2)
-    A = np.array(A)
-    b = np.array(b)
-    sol, *_ = lstsq(A, b)
-    return sol.flatten()
+def solve_position(mic_pos, dt_list, speed=343.0):
+    dr = speed * np.asarray(dt_list)
+    x_ref, y_ref = mic_pos[0]
+    mat = []
+    rhs = []
+    for j in range(1, len(mic_pos)):
+        xj, yj = mic_pos[j]
+        drj = dr[j-1]
+        mat.append([2*(xj - x_ref), 2*(yj - y_ref)])
+        rhs.append((xj*xj + yj*yj) - (x_ref*x_ref + y_ref*y_ref) - drj*drj)
+    mat = np.array(mat)
+    rhs = np.array(rhs)
+    answer, *_ = lstsq(mat, rhs)
+    return answer.flatten()
 
-def tdoa_nonlinear_refine(mics, tdoas, c=343.0, x0=None):
-    if x0 is None:
-        x0 = tdoa_ls_position(mics, tdoas, c=c)
-    def residuals(p):
-        px, py = p
-        d = np.sqrt((mics[:,0]-px)**2 + (mics[:,1]-py)**2)
-        pred_r = d - d[0]
-        meas_r = c * np.asarray(tdoas)
-        return pred_r[1:] - meas_r
-    res = least_squares(residuals, x0, method='lm')
-    return res.x
+def improve_position(mic_pos, dt_list, speed=343.0, start=None):
+    if start is None:
+        start = solve_position(mic_pos, dt_list, c=speed)
+    def mismatch(point):
+        px, py = point
+        dist = np.sqrt((mic_pos[:,0]-px)**2 + (mic_pos[:,1]-py)**2)
+        pred = dist - dist[0]
+        actual = speed * np.asarray(dt_list)
+        return pred[1:] - actual
+    result = least_squares(mismatch, start, method='lm')
+    return result.x
 
-def run_demo(plot=True, use_parabolic_refinement=True, refine_nonlinear=True):
-    fs = 16000
-    c = 343.0
-    duration = 0.5
-    t = np.arange(0, duration, 1/fs)
+def do_experiment(show_plots=True, use_curve_fit=True, do_refine=True):
+    sr = 16000
+    sound_speed = 343.0
+    length = 0.5
+    time_vec = np.arange(0, length, 1/sr)
 
-    mic_side = 0.2
-    mics = np.array([
-        [-mic_side/2, -mic_side/2],
-        [ mic_side/2, -mic_side/2],
-        [ mic_side/2,  mic_side/2],
-        [-mic_side/2,  mic_side/2],
+    spacing = 0.2
+    mic_positions = np.array([
+        [-spacing/2, -spacing/2],
+        [ spacing/2, -spacing/2],
+        [ spacing/2,  spacing/2],
+        [-spacing/2,  spacing/2],
     ])
 
-    src_true = np.array([1.2, 0.3])
+    actual_source = np.array([1.2, 0.3])
 
-    sig_len = int(0.02 * fs)
-    sig_t = np.arange(sig_len)/fs
-    source_sig = chirp(sig_t, f0=100, f1=4000, t1=sig_t[-1], method='linear') * np.hanning(sig_len)
+    pulse_len = int(0.02 * sr)
+    pulse_time = np.arange(pulse_len)/sr
+    pulse = chirp(pulse_time, f0=100, f1=4000, t1=pulse_time[-1], method='linear') * np.hanning(pulse_len)
 
-    distances = np.linalg.norm(mics - src_true, axis=1)
-    delays = distances / c
+    ranges = np.linalg.norm(mic_positions - actual_source, axis=1)
+    toa = ranges / sound_speed
 
-    num_samples = len(t)
-    recv = np.zeros((len(mics), num_samples))
+    total_points = len(time_vec)
+    recorded = np.zeros((len(mic_positions), total_points))
 
-    start_time = 0.05
-    start_sample = int(start_time * fs)
+    begin_at = 0.05
+    begin_idx = int(begin_at * sr)
 
-    for i in range(len(mics)):
-        delayed_sig = fractional_delay(source_sig, delays[i], fs, kind='cubic')
-        insert_start = start_sample
-        insert_end = insert_start + len(delayed_sig)
-        if insert_end > num_samples:
-            delayed_sig = delayed_sig[:num_samples - insert_start]
-            insert_end = num_samples
-        recv[i, insert_start:insert_end] += delayed_sig
+    for m in range(len(mic_positions)):
+        shifted = shift_signal(pulse, toa[m], sr, how='cubic')
+        put_start = begin_idx
+        put_end = put_start + len(shifted)
+        if put_end > total_points:
+            shifted = shifted[:total_points - put_start]
+            put_end = total_points
+        recorded[m, put_start:put_end] += shifted
 
-    snr_db = 10.0
-    signal_power = np.mean(source_sig**2)
-    noise_power = signal_power / (10**(snr_db/10))
-    noise = np.sqrt(noise_power) * np.random.randn(*recv.shape)
-    recv_noisy = recv + noise
+    noise_level = 10.0
+    pulse_energy = np.mean(pulse**2)
+    noise_energy = pulse_energy / (10**(noise_level/10))
+    noise_signal = np.sqrt(noise_energy) * np.random.randn(*recorded.shape)
+    recorded_noisy = recorded + noise_signal
 
-    tdoas = []
-    cc_plots = []
-    pairs = []
-    max_tau = 0.01
-    interp = 8
-    ref = recv_noisy[0]
-    for i in range(1, len(mics)):
-        tau, cc, shift_times = gcc_phat(ref, recv_noisy[i], fs, max_tau=max_tau, interp=interp)
-        if use_parabolic_refinement:
-            peak_idx = int(np.argmax(np.abs(cc)))
-            refined_idx = parabolic_peak(cc, peak_idx)
-            center = (len(cc)-1) // 2
-            shift_samples_refined = refined_idx - center
-            tau = float(shift_samples_refined / interp / fs)
-        tdoas.append(tau)
-        cc_plots.append((cc, shift_times))
-        pairs.append((0, i))
+    dt_estimates = []
+    cc_data = []
+    mic_pairs = []
+    search_window = 0.01
+    interp_factor = 8
+    reference = recorded_noisy[0]
+    for m in range(1, len(mic_positions)):
+        dt, cc, lags = get_gcc_phat(reference, recorded_noisy[m], sr, limit=search_window, factor=interp_factor)
+        if use_curve_fit:
+            rough_peak = int(np.argmax(np.abs(cc)))
+            fine_peak = fit_parabola(cc, rough_peak)
+            middle = (len(cc)-1) // 2
+            samples_off = fine_peak - middle
+            dt = float(samples_off / interp_factor / sr)
+        dt_estimates.append(dt)
+        cc_data.append((cc, lags))
+        mic_pairs.append((0, m))
 
-    tdoas = np.array(tdoas)
+    dt_estimates = np.array(dt_estimates)
 
-    est_pos_ls = tdoa_ls_position(mics, tdoas, c=c)
+    rough_pos = solve_position(mic_positions, dt_estimates, speed=sound_speed)
 
-    if refine_nonlinear:
-        est_pos = tdoa_nonlinear_refine(mics, tdoas, c=c, x0=est_pos_ls)
+    if do_refine:
+        final_pos = improve_position(mic_positions, dt_estimates, speed=sound_speed, start=rough_pos)
     else:
-        est_pos = est_pos_ls
+        final_pos = rough_pos
 
-    err = np.linalg.norm(est_pos - src_true)
+    difference = np.linalg.norm(final_pos - actual_source)
 
-    print("True source position (m):", src_true)
-    print("Estimated source position (m):", est_pos)
-    print("Linear LS estimate (m):", est_pos_ls)
-    print("Localization error (m):", err)
-    print("Estimated TDOAs (s) relative to mic0:", tdoas)
+    print("Actual location:", actual_source)
+    print("Final estimate:", final_pos)
+    print("First guess:", rough_pos)
+    print("Distance off:", difference)
+    print("Time differences:", dt_estimates)
 
-    if plot:
+    if show_plots:
         plt.figure(figsize=(6,6))
-        plt.scatter(mics[:,0], mics[:,1], marker='o', s=80, label='mics')
-        for idx, (mx,my) in enumerate(mics):
-            plt.text(mx+0.005, my+0.005, f"M{idx}", fontsize=10)
-        plt.scatter(src_true[0], src_true[1], marker='x', s=100, label='True')
-        plt.scatter(est_pos[0], est_pos[1], marker='^', s=100, label='Est')
-        plt.scatter(est_pos_ls[0], est_pos_ls[1], marker='s', s=80, label='Est_LS')
-        plt.title("Microphone Array and Source (meters)")
-        plt.xlabel("x (m)")
-        plt.ylabel("y (m)")
+        plt.scatter(mic_positions[:,0], mic_positions[:,1], marker='o', s=80, label='mics')
+        for k, (mx,my) in enumerate(mic_positions):
+            plt.text(mx+0.005, my+0.005, f"M{k}", fontsize=10)
+        plt.scatter(actual_source[0], actual_source[1], marker='x', s=100, label='Actual')
+        plt.scatter(final_pos[0], final_pos[1], marker='^', s=100, label='Final')
+        plt.scatter(rough_pos[0], rough_pos[1], marker='s', s=80, label='First')
+        plt.title("Setup")
+        plt.xlabel("x")
+        plt.ylabel("y")
         plt.axis('equal')
         plt.grid(True)
         plt.legend()
         plt.show()
 
-        win_samples = int(0.08 * fs)
-        win_start = start_sample - int(0.01*fs)
-        if win_start < 0:
-            win_start = 0
-        win_end = win_start + win_samples
-        fig, axs = plt.subplots(len(mics), 1, figsize=(8,6), sharex=True)
-        for i in range(len(mics)):
-            axs[i].plot(np.arange(win_start, win_end)/fs, recv_noisy[i, win_start:win_end])
-            axs[i].set_ylabel(f"M{i}")
-        axs[-1].set_xlabel("time (s)")
-        plt.suptitle("Received noisy signals (short window)")
+        view_len = int(0.08 * sr)
+        view_start = begin_idx - int(0.01*sr)
+        if view_start < 0:
+            view_start = 0
+        view_end = view_start + view_len
+        fig, axes = plt.subplots(len(mic_positions), 1, figsize=(8,6), sharex=True)
+        for m in range(len(mic_positions)):
+            axes[m].plot(np.arange(view_start, view_end)/sr, recorded_noisy[m, view_start:view_end])
+            axes[m].set_ylabel(f"M{m}")
+        axes[-1].set_xlabel("time")
+        plt.suptitle("Signals (zoomed)")
         plt.show()
 
-        for idx, (cc, shift_times) in enumerate(cc_plots):
+        for k, (cc, lags) in enumerate(cc_data):
             plt.figure(figsize=(6,3))
-            plt.plot(shift_times, cc)
-            plt.axvline(tdoas[idx], linestyle='--', color='k', label=f"est tau={tdoas[idx]:.6f}s")
-            plt.title(f"GCC-PHAT: mic0 vs mic{pairs[idx][1]}")
-            plt.xlabel("lag (s)")
-            plt.ylabel("cross-correlation")
-            plt.xlim(-max_tau, max_tau)
+            plt.plot(lags, cc)
+            plt.axvline(dt_estimates[k], linestyle='--', color='k', label=f"dt={dt_estimates[k]:.6f}")
+            plt.title(f"Mic 0 vs Mic{mic_pairs[k][1]}")
+            plt.xlabel("lag")
+            plt.ylabel("correlation")
+            plt.xlim(-search_window, search_window)
             plt.grid(True)
             plt.legend()
             plt.show()
 
     return {
-        'fs': fs,
-        'mics': mics,
-        'src_true': src_true,
-        'est_pos': est_pos,
-        'est_pos_ls': est_pos_ls,
-        'tdoas': tdoas,
-        'recv_noisy': recv_noisy
+        'sr': sr,
+        'mic_positions': mic_positions,
+        'actual_source': actual_source,
+        'final_pos': final_pos,
+        'rough_pos': rough_pos,
+        'dt_estimates': dt_estimates,
+        'recorded_noisy': recorded_noisy
     }
 
 if __name__ == "__main__":
-    results = run_demo(plot=True, use_parabolic_refinement=True, refine_nonlinear=True)
+    data = do_experiment(show_plots=True, use_curve_fit=True, do_refine=True)
